@@ -1,0 +1,91 @@
+name: Midcap 150 Paper Simulation
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution stage'
+        required: true
+        type: choice
+        default: 'EOD_REPORT'
+        options:
+          - SCAN_AND_ENTER
+          - EOD_REPORT
+          - FULL_CYCLE
+          - RESET_CLEAN_SLATE
+      alloc_mode:
+        description: 'Slot capital allocation mode'
+        required: true
+        type: choice
+        default: 'inv_atr'
+        options:
+          - inv_atr
+          - equal
+      news_weight:
+        description: 'News score weight (0.0 to 0.30)'
+        required: false
+        type: string
+        default: '0.15'
+      capital:
+        description: 'Initial capital in INR (used on RESET_CLEAN_SLATE)'
+        required: false
+        type: string
+        default: '100000'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: midcap150-paper-sim-lock
+  cancel-in-progress: false
+
+jobs:
+  run-midcap150-sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Scanner / Simulator
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SWING_CAPITAL: ${{ inputs.capital }}
+          SIM_STAGE: ${{ inputs.mode }}
+        run: |
+          MODE="${{ inputs.mode }}"
+          if [ "$MODE" = "RESET_CLEAN_SLATE" ]; then
+            python midcap150_paper_sim.py RESET_CLEAN_SLATE
+          elif [ "$MODE" = "SCAN_AND_ENTER" ]; then
+            python midcap150_main.py --alloc-mode "${{ inputs.alloc_mode }}" --news-weight "${{ inputs.news_weight }}" --capital "${{ inputs.capital }}"
+            python midcap150_paper_sim.py SCAN_AND_ENTER
+          elif [ "$MODE" = "FULL_CYCLE" ]; then
+            python midcap150_main.py --alloc-mode "${{ inputs.alloc_mode }}" --news-weight "${{ inputs.news_weight }}" --capital "${{ inputs.capital }}"
+            python midcap150_paper_sim.py FULL_CYCLE
+          else
+            python midcap150_main.py --alloc-mode "${{ inputs.alloc_mode }}" --news-weight "${{ inputs.news_weight }}" --capital "${{ inputs.capital }}"
+            python midcap150_paper_sim.py EOD_REPORT
+          fi
+
+      - name: Commit Updated Paper Sim Artifacts
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f midcap150_signals.json midcap150_signal_history.csv midcap150_trades_state.json midcap150_trade_ledger.csv midcap150_daily_performance.csv || true
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(midcap150): ${{ inputs.mode }} update"
+            git push
+          fi
