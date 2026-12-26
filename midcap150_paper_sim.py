@@ -131,6 +131,7 @@ def _default_state() -> dict:
         "initial_capital": INITIAL_CAPITAL,
         "realized_pnl": 0.0,
         "trading_days_since_rebal": REBALANCE_TRADING_DAYS,
+        "rebalance_due": True,
         "last_rebal_eval_date": "",
         "pending_exits": {},       # symbol -> reason (executed at next SCAN_AND_ENTER)
         "open_trades": [],
@@ -321,9 +322,18 @@ def auto_enter_eligible_trades():
     open_syms = {t["symbol"] for t in open_trades}
     avail_slots = max(0, N_SLOTS - len(open_trades))
 
+    # H1_FAST_REENTRY_FROM_CASH parity:
+    # Enter immediately if 0 open positions (fast rebound from cash) OR on scheduled 21D rebalance day.
+    # Avoids mid-month whipsaw refills after single-stock EOD stop-outs.
+    is_fast_reentry = (len(open_trades) == 0)
+    rebalance_due = bool(state.get("rebalance_due", False))
+    entry_window_open = is_fast_reentry or rebalance_due
+
     entered_logs, skipped_logs = [], []
-    if regime != "RISK_ON" or avail_slots <= 0 or not buy_list:
-        skipped_logs.append(f"Regime={regime}, Open={len(open_trades)}/{N_SLOTS}, BuySignals={len(buy_list)}")
+    if regime != "RISK_ON" or avail_slots <= 0 or not buy_list or not entry_window_open:
+        skipped_logs.append(
+            f"Regime={regime}, Open={len(open_trades)}/{N_SLOTS}, EntryWindow={entry_window_open}, BuySignals={len(buy_list)}"
+        )
     else:
         initial_cap = float(state.get("initial_capital", INITIAL_CAPITAL))
         equity_base = initial_cap + realized_pnl
@@ -391,6 +401,8 @@ def auto_enter_eligible_trades():
             open_syms.add(sym)
             entered_logs.append(f"BUY {sym} x{qty} @ INR {fill_px:.2f} (EOD SL INR {eod_sl_px:.2f})")
 
+    if entered_logs and rebalance_due:
+        state["rebalance_due"] = False
     state["open_trades"] = open_trades
     save_json(STATE_FILE, state)
 
@@ -436,6 +448,7 @@ def run_eod_simulation_and_metrics():
     is_rebal_day = (days_since_rebal >= REBALANCE_TRADING_DAYS) and (regime == "RISK_ON")
     if is_rebal_day:
         days_since_rebal = 0
+        state["rebalance_due"] = True
     state["trading_days_since_rebal"] = days_since_rebal
 
     unrealized_pnl = 0.0
