@@ -14,12 +14,14 @@ Key Features:
      - Bounded Blend (default NEWS_WEIGHT = 0.15 => 85% Quant + 15% News):
        News_Score (+25 / +10 / 0) maps to News_Component (100 / 70 / 50), avoiding
        100.0 cap-clipping ties while keeping quant leadership dominant.
-     - Both raw `Score_Leader`, `News_Score`, and `Final_Score` are archived for lift audits.
+     - Robust JSON parser handles flat floats, numeric strings, and nested dicts.
   3. Capital Allocation Engine (`--alloc-mode inv_atr` default, or `equal`):
      - Backtest-verified Inverse-ATR14% (Risk-Parity) weighting capped to [4%, 20%] per slot.
-     - Improved R2 Sharpe (0.72 vs 0.70), PF (1.63 vs 1.56), Day-0 MaxDD (-15.01% vs -16.83%),
-       and 5-Start Worst MaxDD (-19.7% vs -22.4%) while preserving net return (+44.65% vs +43.92%).
-  4. Capital-Preservation Portfolio Rules:
+  4. Data-Sync & Operational Resilience (Freeze-Safe):
+     - 16:00 IST CAS settlement cutoff + >=75% settled ticker coverage lock.
+     - Automatic 60m intraday backfill when Yahoo's 1d feed lags expected close date.
+     - Stale-date guard preventing older scans from overwriting newer `midcap150_signals.json`.
+  5. Capital-Preservation Portfolio Rules:
      - 10 CNC slots, 21-trading-day monthly rebalance, Top-25 keep-rank buffer, -10% EOD SL.
      - Regime Cash Protection: <30% >50SMA = CASH_PROTECT; 30-45% = HOLD_ONLY; >=45% = RISK_ON.
 
@@ -29,9 +31,11 @@ Usage:
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
+import socket
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -45,6 +49,11 @@ try:
     import yfinance as yf
 except ImportError:
     yf = None
+
+try:
+    import httpx
+except ImportError:
+    httpx = None
 
 try:
     import requests
@@ -119,7 +128,7 @@ def now_ist() -> datetime:
 
 
 # ==============================================================================
-# 2. UNIVERSE LOADER & DATA SYNCHRONIZATION
+# 2. UNIVERSE LOADER & DATA SYNCHRONIZATION (WITH 60M INTRADAY BACKFILL)
 # ==============================================================================
 def load_midcap150_universe(csv_path: str = UNIVERSE_CSV, symbol_col: str = UNIVERSE_SYMBOL_COL) -> dict:
     if not os.path.exists(csv_path):
@@ -149,6 +158,7 @@ def load_midcap150_universe(csv_path: str = UNIVERSE_CSV, symbol_col: str = UNIV
 
 
 def _expected_last_trading_date(curr_ist: datetime):
+    """Returns the most recent NSE weekday expected to have a settled close (16:00 IST CAS cutoff)."""
     d = curr_ist.date()
     if d.weekday() < 5 and (curr_ist.hour, curr_ist.minute) >= (16, 0):
         return d
@@ -156,6 +166,95 @@ def _expected_last_trading_date(curr_ist: datetime):
     while d.weekday() >= 5:
         d -= timedelta(days=1)
     return d
+
+
+def _get_close_panel(raw_data: pd.DataFrame) -> pd.DataFrame:
+    if isinstance(raw_data.columns, pd.MultiIndex):
+        if "Close" in raw_data.columns.get_level_values(1):
+            return raw_data.xs("Close", axis=1, level=1)
+        return raw_data.xs("Close", axis=1, level=0)
+    return raw_data[["Close"]]
+
+
+def backfill_missing_daily_from_60m(
+    raw_data: pd.DataFrame,
+    yf_tickers: list,
+    latest_settled_date,
+    expected_date,
+) -> pd.DataFrame:
+    """Synthesizes missing recent NSE daily OHLCV bars from 60m intraday candles when Yahoo's 1d feed lags."""
+    print(
+        f"⚠️ Daily feed lags expected close ({expected_date}; latest settled: {latest_settled_date}). "
+        f"Attempting 60m intraday backfill..."
+    )
+    try:
+        intraday = yf.download(
+            yf_tickers,
+            period="5d",
+            interval="60m",
+            group_by="ticker",
+            threads=True,
+            progress=False,
+            auto_adjust=True,
+        )
+    except Exception as err:
+        print(f"⚠️ 60m backfill download failed: {err}")
+        return raw_data
+
+    if intraday is None or intraday.empty or not isinstance(intraday.columns, pd.MultiIndex):
+        print("⚠️ 60m backfill returned no usable multi-ticker intraday data.")
+        return raw_data
+
+    idx = pd.to_datetime(intraday.index)
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC").tz_convert(IST)
+    else:
+        idx = idx.tz_convert(IST)
+    intraday = intraday.copy()
+    intraday.index = idx
+
+    bar_dates = intraday.index.date
+    mask = (bar_dates > latest_settled_date) & (bar_dates <= expected_date)
+    intraday = intraday.loc[mask]
+    if intraday.empty:
+        print(
+            f"ℹ️ No 60m bars found between {latest_settled_date} and {expected_date} "
+            f"(likely an NSE market holiday)."
+        )
+        return raw_data
+
+    field_level = 1 if "Close" in intraday.columns.get_level_values(1) else 0
+    raw_field_level = 1 if "Close" in raw_data.columns.get_level_values(1) else 0
+
+    agg_map = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    date_keys = pd.to_datetime(intraday.index.strftime("%Y-%m-%d"))
+
+    reconstructed_parts = []
+    for field, agg_fn in agg_map.items():
+        if field not in intraday.columns.get_level_values(field_level):
+            continue
+        panel = intraday.xs(field, axis=1, level=field_level)
+        if agg_fn == "sum":
+            agg_df = panel.groupby(date_keys).sum(min_count=1)
+        else:
+            agg_df = getattr(panel.groupby(date_keys), agg_fn)()
+
+        if raw_field_level == 1:
+            agg_df.columns = pd.MultiIndex.from_product([agg_df.columns, [field]])
+        else:
+            agg_df.columns = pd.MultiIndex.from_product([[field], agg_df.columns])
+        reconstructed_parts.append(agg_df)
+
+    if not reconstructed_parts:
+        return raw_data
+
+    bf_df = pd.concat(reconstructed_parts, axis=1).sort_index()
+    bf_df = bf_df.reindex(columns=raw_data.columns)
+
+    merged = raw_data.combine_first(bf_df).reindex(columns=raw_data.columns).sort_index()
+    added_dates = [d.strftime("%Y-%m-%d") for d in bf_df.index]
+    print(f"✅ 60m backfill merged candidate date(s): {', '.join(added_dates)}")
+    return merged
 
 
 def _sanitize_unadjusted_split_glitches(df: pd.DataFrame, sym: str) -> pd.DataFrame:
@@ -167,7 +266,10 @@ def _sanitize_unadjusted_split_glitches(df: pd.DataFrame, sym: str) -> pd.DataFr
     extreme = gap[gap <= -0.45]
     if not extreme.empty:
         for dt, val in extreme.items():
-            print(f"⚠️ Data hygiene warning [{sym}]: overnight gap {val*100:.1f}% on {dt.strftime('%Y-%m-%d')} (verify corporate action adjustment).")
+            print(
+                f"⚠️ Data hygiene warning [{sym}]: overnight gap {val*100:.1f}% on "
+                f"{dt.strftime('%Y-%m-%d')} (verify corporate action adjustment)."
+            )
     return df
 
 
@@ -198,25 +300,38 @@ def fetch_live_ohlcv_map(symbols: list) -> tuple[dict, pd.Timestamp]:
     expected_date = _expected_last_trading_date(now_ist())
     raw = raw[raw.index.date <= expected_date]
 
-    if isinstance(raw.columns, pd.MultiIndex):
-        lvl = 1 if "Close" in raw.columns.get_level_values(1) else 0
-        close_panel = raw.xs("Close", axis=1, level=lvl)
-    else:
-        close_panel = raw[["Close"]]
-
+    close_panel = _get_close_panel(raw)
     cov = close_panel.notna().mean(axis=1)
+    recent_cov = ", ".join(
+        f"{dt.strftime('%Y-%m-%d')}: {ratio*100:.1f}%"
+        for dt, ratio in cov.tail(3).items()
+    )
+    print(f"Recent 1d ticker coverage (expected {expected_date}): {recent_cov}")
+
     settled = cov[cov >= 0.75].index
     if len(settled) == 0:
         raise RuntimeError("No settled trading date with >=75% ticker coverage.")
+
+    if settled[-1].date() < expected_date:
+        raw = backfill_missing_daily_from_60m(raw, yf_tickers, settled[-1].date(), expected_date)
+        close_panel = _get_close_panel(raw)
+        cov = close_panel.notna().mean(axis=1)
+        settled = cov[cov >= 0.75].index
+
     target_date = settled[-1]
     print(f"Locked settled close date: {target_date.strftime('%Y-%m-%d')} (coverage: {cov.loc[target_date]*100:.1f}%)")
     raw = raw.loc[:target_date]
 
+    raw_field_level = 1 if (isinstance(raw.columns, pd.MultiIndex) and "Close" in raw.columns.get_level_values(1)) else 0
     ohlcv_map = {}
     for sym in symbols:
         yf_sym = f"{sym}.NS"
         try:
-            sub = raw[yf_sym].dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+            if isinstance(raw.columns, pd.MultiIndex):
+                sub = raw[yf_sym] if raw_field_level == 1 else raw.xs(yf_sym, axis=1, level=1)
+            else:
+                sub = raw
+            sub = sub.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
             sub = sub[(sub["Close"] > 0) & (sub["Open"] > 0)]
             if len(sub) >= 130 and sub.index[-1] == target_date:
                 ohlcv_map[sym] = _sanitize_unadjusted_split_glitches(sub, sym)
@@ -245,6 +360,55 @@ def load_offline_ohlcv_map(csv_path: str, symbols: list) -> tuple[dict, pd.Times
 # ==============================================================================
 # 3. GEMINI NEWS CATALYST SCORER (+25 / +10 / 0 / -50 HARD VETO)
 # ==============================================================================
+def _extract_numeric_score(raw_val) -> float:
+    """Safely extracts a float catalyst score from flat numbers, numeric strings, or nested dicts."""
+    if raw_val is None:
+        return 0.0
+    if isinstance(raw_val, dict):
+        for key in ("score", "catalyst_score", "news_score", "value", "rating"):
+            if key in raw_val:
+                return _extract_numeric_score(raw_val[key])
+        for v in raw_val.values():
+            if isinstance(v, (int, float)):
+                return float(v)
+        return 0.0
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val) if np.isfinite(raw_val) else 0.0
+    if isinstance(raw_val, str):
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", raw_val)
+        return float(m.group(0)) if m else 0.0
+    return 0.0
+
+
+def _parse_gemini_score_json(raw_text: str, symbols: list) -> dict:
+    """Parses Gemini JSON response (stripping code fences if present) into canonical {-50, 0, 10, 25} scores."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+
+    # Unwrap single top-level wrapper if model returned {"scores": {...}}
+    if len(parsed) == 1 and not any(sym in parsed for sym in symbols):
+        only_val = next(iter(parsed.values()))
+        if isinstance(only_val, dict):
+            parsed = only_val
+
+    scores = {}
+    for sym in symbols:
+        val = _extract_numeric_score(parsed.get(sym, 0.0))
+        if val <= NEWS_VETO_THRESHOLD:
+            scores[sym] = -50.0
+        elif val >= 20.0:
+            scores[sym] = 25.0
+        elif val >= 5.0:
+            scores[sym] = 10.0
+        else:
+            scores[sym] = 0.0
+    return scores
+
+
 def fetch_and_score_news_catalysts(candidates_df: pd.DataFrame) -> tuple[dict, bool]:
     """
     Fetches 7-day Google News RSS headlines concurrently and batch-scores via Gemini:
@@ -280,7 +444,10 @@ def fetch_and_score_news_catalysts(candidates_df: pd.DataFrame) -> tuple[dict, b
 
     payload = {}
     with ThreadPoolExecutor(max_workers=RSS_MAX_WORKERS) as ex:
-        futs = {ex.submit(_rss, r["Ticker"], r["Company_Name"]): (r["Ticker"], r["Company_Name"]) for _, r in candidates_df.iterrows()}
+        futs = {
+            ex.submit(_rss, r["Ticker"], r["Company_Name"]): (r["Ticker"], r["Company_Name"])
+            for _, r in candidates_df.iterrows()
+        }
         for fut in as_completed(futs):
             sym, cname = futs[fut]
             payload[sym] = {"company_name": cname, "headlines": fut.result()}
@@ -294,33 +461,47 @@ def fetch_and_score_news_catalysts(candidates_df: pd.DataFrame) -> tuple[dict, b
         "  +10.0: Tier 2 supportive catalyst (sector tailwind, strategic partnership, capacity expansion, brokerage upgrade).\n"
         "    0.0: No material news or routine market noise.\n"
         "  -50.0: Auto-Fail negative risk event (earnings miss/collapse, fraud, auditor resignation, regulatory ban/FDA 483, distressed stake sale).\n\n"
-        "Return ONLY valid JSON mapping each NSE ticker to its float score:\n"
+        "Return ONLY a flat JSON object mapping each NSE ticker directly to its float score (no nested objects), e.g.:\n"
+        '{"GLENMARK": 25.0, "COFORGE": 0.0}\n\n'
         f"{json.dumps(payload, indent=2)}"
     )
+
+    net_errors = (http.client.RemoteDisconnected, socket.timeout, ConnectionError)
+    if httpx is not None:
+        net_errors = net_errors + (httpx.TransportError,)
+
+    base_delay = 10
+    max_retries = 3
+    symbols_list = list(payload.keys())
+
     for model_name in [PRIMARY_MODEL, *FALLBACK_MODELS]:
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={"response_mime_type": "application/json"},
-            )
-            parsed = json.loads(resp.text)
-            scores = {}
-            for sym in payload:
-                val = float(parsed.get(sym, 0.0))
-                if val <= NEWS_VETO_THRESHOLD:
-                    scores[sym] = -50.0
-                elif val >= 20.0:
-                    scores[sym] = 25.0
-                elif val >= 5.0:
-                    scores[sym] = 10.0
-                else:
-                    scores[sym] = 0.0
-            return scores, True
-        except Exception as err:
-            print(f"⚠️ Gemini catalyst model {model_name} failed ({str(err)[:80]}); trying fallback...")
-            time.sleep(2)
-    return {sym: 0.0 for sym in payload}, False
+        for attempt in range(max_retries):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
+                )
+                return _parse_gemini_score_json(resp.text, symbols_list), True
+            except net_errors as net_err:
+                print(f"⚠️ Network drop ({type(net_err).__name__}) on {model_name}. Retrying in {base_delay}s...")
+                time.sleep(base_delay)
+                continue
+            except Exception as err:
+                err_str = str(err)
+                is_transient = any(
+                    k in err_str
+                    for k in ["503", "UNAVAILABLE", "429", "ResourceExhausted", "ServiceUnavailable", "disconnected"]
+                )
+                if is_transient and attempt < max_retries - 1:
+                    wait_s = base_delay * (2 ** attempt)
+                    print(f"⚠️ {model_name} transient error ({err_str[:90]}). Retrying in {wait_s}s...")
+                    time.sleep(wait_s)
+                    continue
+                print(f"⚠️ Gemini catalyst model {model_name} failed ({err_str[:100]}); trying fallback...")
+                break
+
+    return {sym: 0.0 for sym in symbols_list}, False
 
 
 # ==============================================================================
@@ -336,8 +517,7 @@ def compute_target_allocations(df_top: pd.DataFrame, alloc_mode: str, capital_in
     out["Target_Weight_Pct"] = 0.0
     out["Target_Alloc_INR"] = 0.0
 
-    # Assign weights across top N_SLOTS non-vetoed names
-    active_mask = (out["News_Score"] > NEWS_VETO_THRESHOLD)
+    active_mask = out["News_Score"] > NEWS_VETO_THRESHOLD
     active_idx = out[active_mask].head(n_slots).index
     k = len(active_idx)
     if k == 0:
@@ -458,7 +638,6 @@ def compute_midcap150_rankings(
     elig["News_Score"] = elig["Ticker"].map(lambda s: news_map.get(s, 0.0))
 
     # Map News_Score (+25 -> 100, +10 -> 70, 0 -> 50) for bounded convex blend when live news is active
-    # (When offline / API key absent, Final_Score == Score_Leader so ranks are never distorted)
     eff_news_w = float(np.clip(news_weight, 0.0, 0.30)) if news_live else 0.0
     elig["News_Component"] = np.where(
         elig["News_Score"] <= NEWS_VETO_THRESHOLD,
@@ -531,29 +710,48 @@ def export_artifacts(ranked_df: pd.DataFrame, breadth: dict):
     buy_list = ranked_df[ranked_df["Status"] == "BUY_ELIGIBLE"].copy()
     keep_symbols = ranked_df[(ranked_df["Rank"] <= KEEP_RANK_BUFFER) & (ranked_df["Status"] != "VETOED")]["Ticker"].tolist()
 
-    sig_cols = [
-        "Rank", "Ticker", "Company_Name", "Final_Score", "Score_Leader", "News_Score",
-        "CMP", "ATR14_Pct", "Target_Weight_Pct", "Target_Alloc_INR",
-        "Pos_52W", "Mom_6M_Skip1M", "RiskAdj_Mom120", "Dist_SMA200",
-    ]
-    payload = {
-        "strategy_version": STRATEGY_VERSION,
-        "generated_at": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
-        "data_date": breadth["Data_Date"],
-        "regime": breadth["Regime"],
-        "allocation_mode": breadth["Allocation_Mode"],
-        "capital_inr": breadth["Capital_INR"],
-        "news_weight_applied": breadth["News_Weight_Applied"],
-        "sma50_pct": breadth["SMA50_Pct"],
-        "sma200_pct": breadth["SMA200_Pct"],
-        "max_picks": breadth["Max_Picks"],
-        "eod_stop_loss_pct": breadth["EOD_Stop_Loss_Pct"],
-        "keep_rank_buffer_tickers": keep_symbols,
-        "top_10_target_weights": ranked_df.head(N_SLOTS)[sig_cols].to_dict(orient="records"),
-        "buy_eligible_signals": buy_list[sig_cols].to_dict(orient="records"),
-    }
-    with open(SIGNALS_OUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+    # Guard against overwriting midcap150_signals.json with an older settled date
+    new_data_date = breadth["Data_Date"]
+    skip_signals_overwrite = False
+    if os.path.exists(SIGNALS_OUT_FILE):
+        try:
+            with open(SIGNALS_OUT_FILE, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            old_data_date = str(existing.get("data_date") or "")
+            if old_data_date and new_data_date < old_data_date:
+                print(
+                    f"⚠️ Skipping {SIGNALS_OUT_FILE} overwrite: settled date {new_data_date} "
+                    f"is older than existing {old_data_date}."
+                )
+                skip_signals_overwrite = True
+        except Exception:
+            pass
+
+    if not skip_signals_overwrite:
+        sig_cols = [
+            "Rank", "Ticker", "Company_Name", "Final_Score", "Score_Leader", "News_Score",
+            "CMP", "ATR14_Pct", "Target_Weight_Pct", "Target_Alloc_INR",
+            "Pos_52W", "Mom_6M_Skip1M", "RiskAdj_Mom120", "Dist_SMA200",
+        ]
+        payload = {
+            "strategy_version": STRATEGY_VERSION,
+            "generated_at": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
+            "data_date": new_data_date,
+            "regime": breadth["Regime"],
+            "allocation_mode": breadth["Allocation_Mode"],
+            "capital_inr": breadth["Capital_INR"],
+            "news_weight_applied": breadth["News_Weight_Applied"],
+            "sma50_pct": breadth["SMA50_Pct"],
+            "sma200_pct": breadth["SMA200_Pct"],
+            "max_picks": breadth["Max_Picks"],
+            "eod_stop_loss_pct": breadth["EOD_Stop_Loss_Pct"],
+            "keep_rank_buffer_tickers": keep_symbols,
+            "top_10_target_weights": ranked_df.head(N_SLOTS)[sig_cols].to_dict(orient="records"),
+            "buy_eligible_signals": buy_list[sig_cols].to_dict(orient="records"),
+        }
+        with open(SIGNALS_OUT_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        print(f"\nExported {len(buy_list)} BUY_ELIGIBLE signals & Top-{len(keep_symbols)} buffer -> {SIGNALS_OUT_FILE}")
 
     hist_cols = [
         "Rank", "Ticker", "Company_Name", "Status", "Final_Score", "Score_Leader", "News_Score",
@@ -561,7 +759,7 @@ def export_artifacts(ranked_df: pd.DataFrame, breadth: dict):
         "ATR14_Pct", "Target_Weight_Pct", "Target_Alloc_INR", "Turnover_Cr",
     ]
     hist_rows = top25[hist_cols].copy()
-    hist_rows.insert(0, "Data_Date", breadth["Data_Date"])
+    hist_rows.insert(0, "Data_Date", new_data_date)
     hist_rows.insert(0, "Strategy_Version", STRATEGY_VERSION)
     hist_rows["Regime"] = breadth["Regime"]
     hist_rows["SMA50_Pct"] = breadth["SMA50_Pct"]
@@ -576,7 +774,6 @@ def export_artifacts(ranked_df: pd.DataFrame, breadth: dict):
         merged = hist_rows
     merged.to_csv(HISTORY_OUT_FILE, index=False)
 
-    print(f"\nExported {len(buy_list)} BUY_ELIGIBLE signals & Top-{len(keep_symbols)} buffer -> {SIGNALS_OUT_FILE}")
     print(f"Archived Top-{len(hist_rows)} rows -> {HISTORY_OUT_FILE} (total rows: {len(merged)})")
 
 
